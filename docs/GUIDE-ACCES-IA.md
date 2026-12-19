@@ -63,8 +63,9 @@ Bonne pratique : si le site le permet, utilise pour la routine un mot de passe *
      Pour le CK :
      - Padel couvert : `https://ck-sportcenter.lu/reservations.php?type_id=1&sport_id=4`
      - Padel indoor : `https://ck-sportcenter.lu/reservations.php?type_id=1&sport_id=9`
-3. Enregistre. Le domaine (`ck-sportcenter.lu`) devient le **seul domaine** que l'IA pourra visiter avec cette entrée
-   (sous-domaines inclus, https uniquement).
+3. Enregistre. Le domaine (`ck-sportcenter.lu`, et `www.ck-sportcenter.lu`) devient le **seul domaine** que l'IA pourra
+   visiter avec cette entrée (https uniquement ; sous-domaines seulement si tu les autorises dans l'accès). Cette adresse
+   est aussi la **seule page de connexion** utilisée : l'IA ne peut pas en choisir une autre.
 
 > Une entrée sans site web ou sans mot de passe ne peut pas être partagée.
 
@@ -76,7 +77,11 @@ Bonne pratique : si le site le permet, utilise pour la routine un mot de passe *
 2. **Nouvel accès** :
    - **Nom de l'accès** : un par routine. Ex. `Routine padel CK`.
    - **Entrées utilisables** : coche uniquement ce dont la routine a besoin (ici `CK Sportcenter`).
-   - **Expiration** : 90 jours recommandé. Évite « Jamais ».
+   - **Droits de l'agent** : « Lecture seule » par défaut. Pour une routine de réservation, choisis « Lecture + envoi de
+     formulaires » et indique le ou les chemins autorisés, un par ligne. Pour le CK : `/reservations.php`.
+     Les champs mot de passe, e-mail, 2FA et paiement sont toujours refusés.
+   - **Sous-domaines** : laisse décoché sauf besoin réel.
+   - **Expiration** : 7, 30 ou 90 jours (maximum). Pour prolonger, modifie l'accès et choisis une nouvelle durée.
 3. **Créer l'accès**. L'app affiche :
    - l'**URL du serveur MCP** : `https://keypassperso.vercel.app/api/mcp`
    - la **valeur de l'en-tête Authorization** : `Bearer kpa_…`
@@ -174,7 +179,7 @@ Dans **Réglages → Accès agents** :
 
 | Action | Quand |
 |---|---|
-| **Journal d'utilisation** | Après chaque nouvelle routine, puis une fois par semaine. Chaque ligne : agent, outil (liste / connexion / page / formulaire), entrée, URL, succès ou échec. |
+| **Journal d'utilisation** | Après chaque nouvelle routine, puis une fois par semaine. Chaque ligne : agent, outil (liste / connexion / page / formulaire), entrée, URL (sans paramètres), méthode, champs envoyés, succès ou échec. |
 | **Modifier** (crayon) | Ajouter/retirer des entrées à un accès. Le changement est immédiat. |
 | **Révoquer** (bouclier barré) | Immédiatement si la clé a pu fuiter, si une routine se comporte mal, ou si tu n'en as plus besoin. Le connecteur cesse aussitôt de fonctionner. |
 
@@ -213,6 +218,9 @@ Rappel : révoquer un accès agent n'a **aucun effet** sur ton coffre principal,
 | `Accès agent invalide, expiré ou révoqué` | Clé mal copiée, accès révoqué ou expiré | Recopie `Bearer kpa_…` ou crée un nouvel accès |
 | `Entrée inconnue : …` | Nom différent dans la consigne | Utilise le nom exact donné par `list_logins` |
 | `Connexion refusée par le site` | Identifiants faux, compte bloqué, étape en plus (CAPTCHA, code SMS) | Teste la connexion toi-même sur le site, corrige l'entrée |
+| `Accès en lecture seule…` / `Chemin non autorisé…` | L'accès n'autorise pas cet envoi | Modifie l'accès : envoi de formulaires + chemin |
+| `Champs sensibles refusés…` | Le formulaire touche au mot de passe, à l'e-mail, à la 2FA ou au paiement | Fais-le toi-même dans le navigateur |
+| `Formulaire de connexion en GET refusé…` | Le site enverrait le mot de passe dans l'URL | Non pris en charge |
 | `Aucun formulaire de connexion trouvé…` | L'URL de l'entrée n'affiche pas le formulaire, ou site 100 % JavaScript | Mets l'URL de la page de connexion ; les sites JavaScript ne sont pas pris en charge |
 | `Domaine non autorisé pour cette entrée` | L'IA a voulu sortir du domaine | Normal : c'est le garde-fou. Recadre la consigne |
 | `Seules les URL https sont autorisées` | Lien en http | Utilise la version https |
@@ -225,9 +233,9 @@ Rappel : révoquer un accès agent n'a **aucun effet** sur ton coffre principal,
 | Outil | Paramètres | Effet |
 |---|---|---|
 | `list_logins` | aucun | Noms et domaines des entrées partagées. Aucun secret. |
-| `site_login` | `entry` (nom), `url` (optionnel) | Connexion côté serveur. Renvoie `Session : kps_…` et la page obtenue. |
+| `site_login` | `entry` (nom exact) | Connexion côté serveur sur la page enregistrée dans l'entrée. Renvoie `Session : kps_…` et la page obtenue. |
 | `site_get` | `session`, `url` | Ouvre une page du domaine autorisé avec la session. |
-| `site_submit` | `session`, `url`, `fields`, `method` (POST par défaut) | Envoie un formulaire. Champs à cocher multiples : tableau de valeurs. |
+| `site_submit` | `session`, `url`, `fields`, `method` (POST par défaut) | Envoie un formulaire, si l'accès l'autorise et vers un chemin autorisé. Champs sensibles refusés. Champs à cocher multiples : tableau de valeurs. N'apparaît pas pour un accès en lecture seule. |
 
 Format des pages renvoyées : `URL`, statut HTTP, `TEXTE` (avec marqueurs d'état comme `[available]`,
 `[ordered]`, `[selected]`), `FORMULAIRES` (action, méthode, champs ; les mots de passe sont indiqués
@@ -249,7 +257,7 @@ Format des pages renvoyées : `URL`, statut HTTP, `TEXTE` (avec marqueurs d'éta
 ## Check-list express
 
 - [ ] Entrée créée avec site web = page de connexion, mot de passe unique
-- [ ] Accès agent : une routine, entrées minimales, expiration 90 jours
+- [ ] Accès agent : une routine, entrées minimales, lecture seule sauf besoin, chemins d'envoi précis, expiration 90 jours max
 - [ ] Clé `kpa_…` collée uniquement dans l'en-tête du connecteur claude.ai
 - [ ] Tests 1 → 3 réussis en conversation, réservation vérifiée sur le site
 - [ ] Tâche planifiée avec consigne bornée (section 7)

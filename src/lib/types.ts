@@ -25,7 +25,10 @@ export interface AgentAccess {
   name: string
   token: string // kpa_… access token; lives only inside the encrypted vault and the connector config
   entryIds: string[]
-  expiresAt: number | null
+  expiresAt: number | null // null only for accesses created before expiry became mandatory
+  mode?: 'read' | 'submit' // missing = read-only
+  submitPaths?: string[] // path prefixes the agent may submit forms to
+  subdomains?: boolean // also allow subdomains of each entry's site
   createdAt: number
   updatedAt: number
 }

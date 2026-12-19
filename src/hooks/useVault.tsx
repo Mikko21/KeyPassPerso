@@ -1,11 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ApiError, api, type AgentLogEvent } from '../lib/api'
-import { buildGrant, generateAgentToken, grantSignature } from '../lib/agents'
+import { ApiError, api } from '../lib/api'
 import { decryptVault, deriveKeys, encryptVault, newKdfParams, type KdfParams, type SessionKeys, type VaultEnvelope } from '../lib/crypto'
 import { mergeVaults } from '../lib/merge'
 import { hashRecoveryCode } from '../lib/mfa'
 import { clearLegacy, downloadBackup, loadLegacyEnvelope, readBackupFile, sessionStore } from '../lib/storage'
-import { DEFAULT_SETTINGS, emptyVault, type AgentAccess, type Entry, type Settings, type VaultData } from '../lib/types'
+import { DEFAULT_SETTINGS, emptyVault, type Entry, type Settings, type VaultData } from '../lib/types'
+import { useAgentGrants, type AgentOps } from './useAgentGrants'
+import { useAutoLock } from './useAutoLock'
 
 type Status = 'loading' | 'unreachable' | 'setup' | 'locked' | 'mfa' | 'unlocked'
 type SaveStatus = 'saved' | 'saving' | 'error' | 'reauth'
@@ -37,7 +38,12 @@ export interface SetupInput {
   ignoreLegacy: boolean
 }
 
-interface VaultApi {
+/** Server answers meaning "this session or password no longer works here". */
+function isAuthLost(err: unknown): boolean {
+  return err instanceof ApiError && (err.code === 'mfa_required' || err.code === 'bad_password' || err.code === 'bad_credentials')
+}
+
+interface VaultApi extends AgentOps {
   status: Status
   bootError: string | null
   data: VaultData | null
@@ -56,15 +62,12 @@ interface VaultApi {
   remove(id: string): void
   updateSettings(patch: Partial<Settings>): void
   refresh(): Promise<void>
-  changePassword(current: string, next: string): Promise<void>
+  changePassword(current: string, next: string): Promise<{ historyPurged: boolean }>
   reconfigureTotp(secret: string, code: string): Promise<void>
   regenerateRecovery(codes: string[]): Promise<void>
   revokeSessions(): Promise<void>
   forgetDevice(): void
   listHistory(): Promise<{ rev: number; at: number; size: number }[]>
-  saveAgent(input: { id?: string; name: string; entryIds: string[]; expiresAt: number | null }): Promise<string | null>
-  revokeAgent(id: string): Promise<void>
-  agentLog(): Promise<AgentLogEvent[]>
   openVersion(rev: number, oldPassword?: string): Promise<VaultData>
   restore(data: VaultData): void
   exportBackup(): Promise<void>
@@ -105,8 +108,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   const dirtyRef = useRef(false)
   const savingRef = useRef(false)
   const timerRef = useRef<number | undefined>(undefined)
-  // Last grant signature pushed per agent, to re-seal shared entries only when they change.
-  const grantSigRef = useRef(new Map<string, string>())
+  const grants = useAgentGrants()
 
   const commitData = useCallback((d: VaultData) => {
     dataRef.current = d
@@ -143,30 +145,14 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       revRef.current = env.rev
       dirtyRef.current = false
       const opened = normalize(d)
-      grantSigRef.current = new Map((opened.agents ?? []).map((a) => [a.id, grantSignature(a, opened.entries)]))
+      grants.reset(opened)
       commitData(opened)
       setSaveState({ status: 'saved', error: null, lastSavedAt: env.updatedAt })
       setTrusted(sessionStore.isTrusted())
       setStatus('unlocked')
     },
-    [commitData],
+    [commitData, grants],
   )
-
-  /** Re-seals the credentials shared with agents whose entries changed since the last push. */
-  const syncGrants = useCallback(async (authKey: string, session: string) => {
-    const d = dataRef.current
-    if (!d) return
-    for (const a of d.agents ?? []) {
-      const sig = grantSignature(a, d.entries)
-      if (grantSigRef.current.get(a.id) === sig) continue
-      try {
-        await api.agentSave(authKey, session, await buildGrant(a, d.entries))
-        grantSigRef.current.set(a.id, sig)
-      } catch (err) {
-        console.error('agent grant sync failed', err)
-      }
-    }
-  }, [])
 
   /** Pushes local changes; on version conflict, merges the remote vault and retries. */
   const flush = useCallback(async (): Promise<void> => {
@@ -198,7 +184,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
             revRef.current = err.remote.rev
             continue
           }
-          if (err instanceof ApiError && (err.code === 'mfa_required' || err.code === 'bad_password')) {
+          if (isAuthLost(err)) {
             sessionRef.current = null
             setSaveState((s) => ({ ...s, status: 'reauth', error: null }))
             return
@@ -208,14 +194,14 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       }
       if (!succeeded) throw new Error('Conflit de synchronisation persistant')
       setSaveState({ status: 'saved', error: null, lastSavedAt: Date.now() })
-      void syncGrants(keys.authKey, session)
+      void grants.sync(dataRef.current, keys.authKey, session)
     } catch (err) {
       setSaveState((s) => ({ ...s, status: 'error', error: message(err, 'Échec de l’enregistrement') }))
     } finally {
       savingRef.current = false
       if (succeeded && dirtyRef.current) timerRef.current = window.setTimeout(() => void flush(), 300)
     }
-  }, [commitData, syncGrants])
+  }, [commitData, grants])
 
   const scheduleFlush = useCallback(() => {
     window.clearTimeout(timerRef.current)
@@ -246,7 +232,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         setSaveState({ status: 'saved', error: null, lastSavedAt: envelope.updatedAt })
       }
     } catch (err) {
-      if (err instanceof ApiError && (err.code === 'mfa_required' || err.code === 'bad_password')) {
+      if (isAuthLost(err)) {
         sessionRef.current = null
         setSaveState((s) => ({ ...s, status: 'reauth' }))
       }
@@ -349,7 +335,12 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     async (f: SecondFactor) => {
       const keys = pendingKeysRef.current
       if (!keys) throw new Error('Session expirée, recommence')
-      const r = await login(keys, f)
+      const r = await login(keys, f).catch((err: unknown) => {
+        if (err instanceof ApiError && err.code === 'bad_credentials') {
+          throw new Error('Mot de passe maître ou code 2FA incorrect. Vérifie le code, ou reviens en arrière pour ressaisir le mot de passe.')
+        }
+        throw err
+      })
       pendingKeysRef.current = null
       await open(keys, r.envelope, r.session.token)
       return { recoveryUsed: r.recoveryUsed, recoveryLeft: r.recoveryLeft }
@@ -362,8 +353,8 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       const keys = keysRef.current
       if (!keys) return
       const r = await login(keys, f).catch((err: unknown) => {
-        if (err instanceof ApiError && err.code === 'bad_password') {
-          throw new Error('Le mot de passe maître a été changé sur un autre appareil : ferme cette fenêtre pour verrouiller, puis déverrouille avec le nouveau.')
+        if (err instanceof ApiError && (err.code === 'bad_password' || err.code === 'bad_credentials')) {
+          throw new Error('Code 2FA incorrect, ou le mot de passe maître a été changé sur un autre appareil : dans ce cas, verrouille puis déverrouille avec le nouveau.')
         }
         throw err
       })
@@ -401,6 +392,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
           sessionRef.current = r.session.token
           sessionStore.update(r.session)
         }
+        return { historyPurged: r.historyPurged === true }
       } catch (err) {
         if (err instanceof ApiError && err.code === 'conflict') {
           await refresh()
@@ -458,34 +450,13 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         sessionStore.set(r.session, false)
         sessionRef.current = r.session.token
         setTrusted(false)
+        grants.forgetAll(mutate)
       },
       forgetDevice: () => {
         sessionStore.forgetTrusted()
         setTrusted(false)
       },
-      saveAgent: async (input) => {
-        const { keys, session } = requireSession()
-        const d = dataRef.current!
-        const now = Date.now()
-        const existing = (d.agents ?? []).find((a) => a.id === input.id)
-        const access: AgentAccess = existing
-          ? { ...existing, name: input.name, entryIds: input.entryIds, expiresAt: input.expiresAt, updatedAt: now }
-          : { id: crypto.randomUUID(), name: input.name, token: generateAgentToken(), entryIds: input.entryIds, expiresAt: input.expiresAt, createdAt: now, updatedAt: now }
-        await api.agentSave(keys.authKey, session, await buildGrant(access, d.entries))
-        grantSigRef.current.set(access.id, grantSignature(access, d.entries))
-        mutate((v) => ({ ...v, agents: [...(v.agents ?? []).filter((a) => a.id !== access.id), access] }))
-        return existing ? null : access.token
-      },
-      revokeAgent: async (id) => {
-        const { keys, session } = requireSession()
-        await api.agentRevoke(keys.authKey, session, id)
-        grantSigRef.current.delete(id)
-        mutate((v) => ({ ...v, agents: (v.agents ?? []).filter((a) => a.id !== id), deleted: { ...v.deleted, [id]: Date.now() } }))
-      },
-      agentLog: async () => {
-        const { keys, session } = requireSession()
-        return (await api.agents(keys.authKey, session)).log
-      },
+      ...grants.ops({ dataRef, requireSession, mutate }),
       listHistory: async () => {
         const { keys, session } = requireSession()
         return (await api.history(keys.authKey, session)).versions
@@ -532,32 +503,12 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       },
     }),
     // requireSession reads refs only, so it is safe to omit.
-    [status, bootError, data, recoveryLeft, trusted, hasLegacy, saveState, bootstrap, setup, unlock, verifyMfa, reauth, lock, mutate, refresh, changePassword],
+    [status, bootError, data, recoveryLeft, trusted, hasLegacy, saveState, bootstrap, setup, unlock, verifyMfa, reauth, lock, mutate, refresh, changePassword, grants],
   )
 
   useAutoLock(status === 'unlocked', (data?.settings.autoLockMinutes ?? 5) * 60_000, lock)
 
   return <VaultContext.Provider value={value}>{children}</VaultContext.Provider>
-}
-
-/** Locks after inactivity; activity = pointer, key, scroll, focus. */
-function useAutoLock(active: boolean, ms: number, lock: () => void) {
-  useEffect(() => {
-    if (!active || ms <= 0) return
-    let last = Date.now()
-    const bump = () => {
-      last = Date.now()
-    }
-    const events = ['pointerdown', 'keydown', 'wheel', 'touchstart', 'focus'] as const
-    events.forEach((e) => window.addEventListener(e, bump, { passive: true }))
-    const id = window.setInterval(() => {
-      if (Date.now() - last >= ms) lock()
-    }, 5_000)
-    return () => {
-      events.forEach((e) => window.removeEventListener(e, bump))
-      window.clearInterval(id)
-    }
-  }, [active, ms, lock])
 }
 
 export function useVault(): VaultApi {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { ArrowLeft, Bot, Check, Copy, Loader2, Pencil, Plus, ScrollText, ShieldOff, X } from 'lucide-react'
 import { useVault } from '../hooks/useVault'
-import { isShareable, MCP_URL } from '../lib/agents'
+import { effectiveExpiry, isShareable, MAX_AGENT_DAYS, MCP_URL, parseSubmitPaths } from '../lib/agents'
 import type { AgentLogEvent } from '../lib/api'
 import { hostOf } from '../lib/categories'
 import type { AgentAccess } from '../lib/types'
@@ -11,12 +11,13 @@ import { Button, cx, Field, IconButton, Input, Modal } from './ui'
 
 type View = { kind: 'list' } | { kind: 'edit'; agent?: AgentAccess } | { kind: 'created'; name: string; token: string } | { kind: 'log' }
 
-const EXPIRY: [number | null, string][] = [
+// Every access expires (90 days at most): a forgotten token must not stay valid forever.
+const EXPIRY: [number, string][] = [
+  [7, '7 jours'],
   [30, '30 jours'],
-  [90, '90 jours'],
-  [365, '1 an'],
-  [null, 'Jamais'],
+  [MAX_AGENT_DAYS, `${MAX_AGENT_DAYS} jours`],
 ]
+const DAY = 24 * 3600 * 1000
 
 function fmt(t: number) {
   return new Date(t).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' })
@@ -46,7 +47,11 @@ function Editor({ agent, onDone, onCancel }: { agent?: AgentAccess; onDone: (tok
   const entries = useMemo(() => (vault.data?.entries ?? []).filter(isShareable).sort((a, b) => a.title.localeCompare(b.title, 'fr')), [vault.data])
   const [name, setName] = useState(agent?.name ?? '')
   const [selected, setSelected] = useState<Set<string>>(new Set(agent?.entryIds ?? []))
-  const [expiry, setExpiry] = useState<number | null>(agent ? null : 90)
+  // null = keep the current expiry (editing only).
+  const [expiry, setExpiry] = useState<number | null>(agent ? null : 30)
+  const [canSubmit, setCanSubmit] = useState(agent?.mode === 'submit')
+  const [paths, setPaths] = useState((agent?.submitPaths ?? []).join('\n'))
+  const [subdomains, setSubdomains] = useState(agent?.subdomains === true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -54,11 +59,21 @@ function Editor({ agent, onDone, onCancel }: { agent?: AgentAccess; onDone: (tok
     e.preventDefault()
     if (!name.trim()) return setError('Donne un nom à cet accès (ex. « Routine padel »).')
     if (!selected.size) return setError('Choisis au moins une entrée.')
+    const submitPaths = parseSubmitPaths(paths)
+    if (canSubmit && !submitPaths.length) return setError('Indique au moins un chemin autorisé pour l’envoi de formulaires (ex. /reservations.php).')
     setBusy(true)
     setError(null)
     try {
-      const expiresAt = agent ? agent.expiresAt : expiry === null ? null : Date.now() + expiry * 24 * 3600 * 1000
-      const token = await vault.saveAgent({ id: agent?.id, name: name.trim(), entryIds: [...selected], expiresAt })
+      const expiresAt = expiry === null && agent ? effectiveExpiry(agent) : Date.now() + (expiry ?? 30) * DAY
+      const token = await vault.saveAgent({
+        id: agent?.id,
+        name: name.trim(),
+        entryIds: [...selected],
+        expiresAt,
+        mode: canSubmit ? 'submit' : 'read',
+        submitPaths: canSubmit ? submitPaths : [],
+        subdomains,
+      })
       onDone(token, name.trim())
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur')
@@ -105,31 +120,77 @@ function Editor({ agent, onDone, onCancel }: { agent?: AgentAccess; onDone: (tok
           ))}
         </div>
       </Field>
-      {!agent && (
-        <Field label="Expiration">
-          <div className="flex flex-wrap gap-2">
-            {EXPIRY.map(([v, l]) => (
-              <button
-                type="button"
-                key={l}
-                onClick={() => setExpiry(v)}
-                className={cx('rounded-full border px-3 py-1.5 text-xs', expiry === v ? 'border-gold-400/40 bg-gold-400/10 text-gold-200' : 'border-white/[0.07] text-ink-300')}
-              >
-                {l}
-              </button>
-            ))}
-          </div>
-        </Field>
-      )}
+      <Field label="Droits de l’agent">
+        <div className="space-y-2 rounded-2xl border border-white/[0.06] p-3">
+          <Toggle checked={!canSubmit} onChange={() => setCanSubmit(false)} label="Lecture seule" hint="Se connecter et lire les pages. Aucun formulaire envoyé." />
+          <Toggle
+            checked={canSubmit}
+            onChange={() => setCanSubmit(true)}
+            label="Lecture + envoi de formulaires"
+            hint="Seulement vers les chemins ci-dessous. Les champs mot de passe, e-mail, 2FA et paiement sont toujours refusés."
+          />
+          {canSubmit && (
+            <textarea
+              value={paths}
+              onChange={(e) => setPaths(e.target.value)}
+              rows={3}
+              placeholder={'/reservations.php\n/booking/'}
+              className="w-full rounded-xl border border-white/[0.08] bg-ink-900/80 px-3 py-2 font-mono text-[13px] text-ink-100"
+            />
+          )}
+          <label className="flex items-start gap-2 pt-1 text-sm text-ink-200">
+            <input type="checkbox" className="mt-1" checked={subdomains} onChange={(e) => setSubdomains(e.target.checked)} />
+            <span>
+              Autoriser aussi les sous-domaines
+              <span className="block text-xs text-ink-400">À éviter si le site héberge des pages d’autres personnes (blogs, forums…).</span>
+            </span>
+          </label>
+        </div>
+      </Field>
+      <Field label={agent ? `Expiration (actuelle : ${new Date(effectiveExpiry(agent)).toLocaleDateString('fr-FR')})` : 'Expiration'}>
+        <div className="flex flex-wrap gap-2">
+          {agent && (
+            <button
+              type="button"
+              onClick={() => setExpiry(null)}
+              className={cx('rounded-full border px-3 py-1.5 text-xs', expiry === null ? 'border-gold-400/40 bg-gold-400/10 text-gold-200' : 'border-white/[0.07] text-ink-300')}
+            >
+              Inchangée
+            </button>
+          )}
+          {EXPIRY.map(([v, l]) => (
+            <button
+              type="button"
+              key={l}
+              onClick={() => setExpiry(v)}
+              className={cx('rounded-full border px-3 py-1.5 text-xs', expiry === v ? 'border-gold-400/40 bg-gold-400/10 text-gold-200' : 'border-white/[0.07] text-ink-300')}
+            >
+              {agent ? `${l} à partir d’aujourd’hui` : l}
+            </button>
+          ))}
+        </div>
+      </Field>
       <p className="text-xs leading-relaxed text-ink-400">
-        Seules ces entrées sont rechiffrées pour l’agent. Il pourra se connecter aux sites correspondants (et seulement à ces domaines), sans jamais
-        recevoir les mots de passe.
+        Seules ces entrées sont rechiffrées pour l’agent. Il se connecte sur la page enregistrée dans l’entrée (et seulement sur ces domaines), sans
+        jamais recevoir les mots de passe. Pendant son utilisation, le serveur déchiffre ces identifiants en mémoire pour se connecter à ta place.
       </p>
       {error && <p className="text-sm text-rose-300">{error}</p>}
       <Button type="submit" variant="primary" className="h-12 w-full" disabled={busy}>
         {busy && <Loader2 className="size-4 animate-spin" />} {agent ? 'Enregistrer' : 'Créer l’accès'}
       </Button>
     </form>
+  )
+}
+
+function Toggle({ checked, onChange, label, hint }: { checked: boolean; onChange: () => void; label: string; hint: string }) {
+  return (
+    <button type="button" onClick={onChange} className={cx('flex w-full items-start gap-3 rounded-xl px-2.5 py-2 text-left', checked ? 'bg-gold-400/[0.08]' : 'hover:bg-white/[0.03]')}>
+      <span className={cx('mt-0.5 flex size-4 shrink-0 rounded-full border', checked ? 'border-gold-400 bg-gold-400' : 'border-white/20')} />
+      <span className="min-w-0">
+        <span className="block text-sm text-ink-100">{label}</span>
+        <span className="block text-xs text-ink-400">{hint}</span>
+      </span>
+    </button>
   )
 }
 
@@ -163,7 +224,19 @@ function LogView({ onBack }: { onBack: () => void }) {
               </span>
               <span className="shrink-0 text-xs text-ink-400">{fmt(e.at)}</span>
             </div>
-            {(e.url || e.detail) && <div className="mt-0.5 truncate pl-5 text-xs text-ink-400">{e.detail ?? e.url}</div>}
+            {(e.url || e.detail) && (
+              <div className="mt-0.5 truncate pl-5 text-xs text-ink-400">
+                {e.method && `${e.method} `}
+                {e.detail ?? e.url}
+              </div>
+            )}
+            {e.fields && Object.keys(e.fields).length > 0 && (
+              <div className="mt-0.5 pl-5 font-mono text-[11px] break-all text-ink-400">
+                {Object.entries(e.fields)
+                  .map(([k, v]) => `${k}=${v}`)
+                  .join(' · ')}
+              </div>
+            )}
           </li>
         ))}
       </ul>
@@ -203,7 +276,8 @@ export function AgentsDialog({ onClose }: { onClose: () => void }) {
           )}
           <ul className="space-y-2">
             {agents.map((a) => {
-              const expired = a.expiresAt !== null && a.expiresAt < Date.now()
+              const expiresAt = effectiveExpiry(a)
+              const expired = expiresAt < Date.now()
               const names = a.entryIds.map((id) => entries.find((e) => e.id === id)?.title).filter(Boolean)
               return (
                 <li key={a.id} className="flex items-center gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-4 py-3">
@@ -211,7 +285,8 @@ export function AgentsDialog({ onClose }: { onClose: () => void }) {
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm text-ink-100">{a.name}</div>
                     <div className="truncate text-xs text-ink-400">
-                      {names.join(', ') || 'aucune entrée'} · {expired ? 'expiré' : a.expiresAt ? `expire le ${new Date(a.expiresAt).toLocaleDateString('fr-FR')}` : 'sans expiration'}
+                      {names.join(', ') || 'aucune entrée'} · {a.mode === 'submit' ? 'lecture + formulaires' : 'lecture seule'} ·{' '}
+                      {expired ? 'expiré (modifie-le pour le prolonger)' : `expire le ${new Date(expiresAt).toLocaleDateString('fr-FR')}`}
                     </div>
                   </div>
                   <IconButton label="Modifier" onClick={() => setView({ kind: 'edit', agent: a })}>
