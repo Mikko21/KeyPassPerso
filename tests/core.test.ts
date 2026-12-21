@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { decryptVault, deriveKeys, encryptVault, type KdfParams } from '../src/lib/crypto'
+import { assertKdf, decryptVault, deriveKeys, encryptVault, type KdfParams } from '../src/lib/crypto'
 import { estimateStrength, generatePassword } from '../src/lib/generator'
 import { mergeVaults } from '../src/lib/merge'
 import { generateTotp } from '../src/lib/totp'
 import { emptyVault, newEntry } from '../src/lib/types'
 
-// Low iteration count keeps tests fast; production uses 600k.
-const kdf: KdfParams = { name: 'PBKDF2-SHA256', iterations: 1000, salt: 'AAAAAAAAAAAAAAAAAAAAAA==' }
+// The client refuses anything below the production 600k iterations, so tests use it too.
+const kdf: KdfParams = { name: 'PBKDF2-SHA256', iterations: 600_000, salt: 'AAAAAAAAAAAAAAAAAAAAAA==' }
 
 describe('crypto', () => {
   it('round-trips a vault', async () => {
@@ -34,6 +34,17 @@ describe('crypto', () => {
     expect(a.authKey).toMatch(/^[0-9a-f]{64}$/)
     expect(a.authKey).toBe(b.authKey)
     expect(a.authKey).not.toBe(c.authKey)
+  })
+})
+
+describe('kdf downgrade protection', () => {
+  it('refuses weak or malformed parameters before deriving anything', async () => {
+    expect(() => assertKdf(kdf)).not.toThrow()
+    await expect(deriveKeys('pw', { ...kdf, iterations: 1 })).rejects.toThrow(/trop faibles/)
+    await expect(deriveKeys('pw', { ...kdf, iterations: 599_999 })).rejects.toThrow(/trop faibles/)
+    await expect(deriveKeys('pw', { ...kdf, iterations: 1e9 })).rejects.toThrow(/trop faibles/)
+    await expect(deriveKeys('pw', { ...kdf, name: 'MD5' as never })).rejects.toThrow(/inconnus/)
+    await expect(deriveKeys('pw', { ...kdf, salt: 'AAAA' })).rejects.toThrow(/Sel/)
   })
 })
 

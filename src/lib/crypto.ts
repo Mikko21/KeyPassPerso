@@ -56,7 +56,30 @@ export function newKdfParams(): KdfParams {
   return { name: 'PBKDF2-SHA256', iterations: KDF_ITERATIONS, salt: toB64(randomBytes(16)) }
 }
 
+/** Upper bound so a hostile server cannot freeze the tab with absurd parameters either. */
+const MAX_KDF_ITERATIONS = 10_000_000
+
+/**
+ * Refuses weak KDF parameters before deriving anything. The parameters come from the server (or a
+ * backup file): without this check, a compromised server could serve iterations = 1, receive the
+ * resulting authKey and brute-force the master password almost for free.
+ */
+export function assertKdf(kdf: KdfParams): void {
+  if (kdf?.name !== 'PBKDF2-SHA256') throw new Error('Paramètres de chiffrement inconnus : refusés')
+  if (!Number.isInteger(kdf.iterations) || kdf.iterations < KDF_ITERATIONS || kdf.iterations > MAX_KDF_ITERATIONS) {
+    throw new Error('Paramètres de chiffrement trop faibles ou invalides : refusés (serveur ou fichier suspect)')
+  }
+  let saltLength = 0
+  try {
+    saltLength = fromB64(kdf.salt).length
+  } catch {
+    // invalid base64, rejected below
+  }
+  if (saltLength < 16) throw new Error('Sel de chiffrement invalide : refusé')
+}
+
 export async function deriveKeys(password: string, kdf: KdfParams): Promise<SessionKeys> {
+  assertKdf(kdf)
   const pwKey = await crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(password.normalize('NFKC')),

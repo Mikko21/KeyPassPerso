@@ -3,13 +3,18 @@
 // only while serving a request that carries the token. The main vault is never involved.
 
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto'
+import { del, list } from '@vercel/blob'
 import { readJson, removeJson, writeJson } from './store.js'
+import type { Cookie } from './web.js'
 
 const AGENTS_PATH = 'kpp/agents.json'
-const LOG_PATH = 'kpp/agent-log.json'
+const LEGACY_LOG_PATH = 'kpp/agent-log.json'
+const LOG_PREFIX = 'kpp/agent-log/'
 const SESSION_PREFIX = 'kpp/agent-sessions/'
-const LOG_KEEP = 300
+const LOG_KEEP = 500
+const LOG_SHOW = 100
 export const SESSION_TTL_MS = 30 * 60 * 1000
+export const MAX_GRANT_TTL_MS = 90 * 24 * 3600 * 1000
 
 export interface SealedBox {
   iv: string
@@ -19,24 +24,29 @@ export interface SealedBox {
 export interface SharedEntry {
   entryId: string
   title: string
-  host: string // allowed domain (subdomains included)
-  sealed: SealedBox // { username, password, url, totp } as JSON
+  host: string // allowed domain
+  loginUrl: string // pinned login page; the agent cannot choose another one
+  sealed: SealedBox // { username, password } as JSON
 }
+
+export type AgentMode = 'read' | 'submit'
 
 export interface AgentGrant {
   id: string
   name: string
   tokenHash: string
   createdAt: number
-  expiresAt: number | null
+  expiresAt: number
+  mode: AgentMode // 'read': site_submit refused
+  submitPaths: string[] // path prefixes site_submit may post to (mode 'submit' only)
+  subdomains: boolean // also allow subdomains of each entry's host
   entries: SharedEntry[]
 }
 
 export interface Credential {
   username: string
   password: string
-  url: string
-  totp: string
+  url?: string // grants sealed before login pinning
 }
 
 export interface LogEvent {
@@ -45,7 +55,9 @@ export interface LogEvent {
   agentName: string
   tool: string
   entry?: string
-  url?: string
+  url?: string // origin + path only, never the query string
+  method?: string
+  fields?: Record<string, string> // submitted form fields, sensitive values redacted
   ok: boolean
   detail?: string
 }
@@ -75,9 +87,26 @@ export function sealBox(value: unknown, token: string): SealedBox {
 
 // ---------- Grants ----------
 
+/** Fills safe defaults for grants stored before read-only mode, pinning and mandatory expiry existed. */
+function normalizeGrant(g: Partial<AgentGrant> & Pick<AgentGrant, 'id' | 'tokenHash' | 'entries'>): AgentGrant {
+  const createdAt = g.createdAt || 0
+  const cap = createdAt + MAX_GRANT_TTL_MS
+  return {
+    id: g.id,
+    name: g.name ?? 'Agent',
+    tokenHash: g.tokenHash,
+    createdAt,
+    expiresAt: g.expiresAt ? Math.min(g.expiresAt, cap) : cap,
+    mode: g.mode === 'submit' ? 'submit' : 'read',
+    submitPaths: Array.isArray(g.submitPaths) ? g.submitPaths : [],
+    subdomains: g.subdomains === true,
+    entries: g.entries.map((e) => ({ ...e, loginUrl: e.loginUrl ?? '' })),
+  }
+}
+
 export async function loadGrants() {
   const loaded = await readJson<{ agents: AgentGrant[] }>(AGENTS_PATH)
-  return { agents: loaded?.value.agents ?? [], etag: loaded?.etag ?? null }
+  return { agents: (loaded?.value.agents ?? []).map(normalizeGrant), etag: loaded?.etag ?? null }
 }
 
 export async function updateGrants(fn: (agents: AgentGrant[]) => AgentGrant[]): Promise<AgentGrant[]> {
@@ -93,23 +122,36 @@ export async function findGrant(token: string): Promise<AgentGrant | null> {
   const h = tokenHash(token)
   const { agents } = await loadGrants()
   const grant = agents.find((a) => a.tokenHash === h)
-  if (!grant || (grant.expiresAt && grant.expiresAt < Date.now())) return null
+  if (!grant || grant.expiresAt < Date.now()) return null
   return grant
 }
 
-// ---------- Usage log ----------
+// ---------- Usage log: append-only, one blob per event ----------
+// Names sort newest first (inverted timestamp), so concurrent calls never overwrite each other.
+
+function logPath(at: number): string {
+  return `${LOG_PREFIX}${String(9_999_999_999_999 - at).padStart(13, '0')}-${randomBytes(4).toString('hex')}.json`
+}
 
 export async function loadLog(): Promise<LogEvent[]> {
-  return (await readJson<{ events: LogEvent[] }>(LOG_PATH))?.value.events ?? []
+  const { blobs } = await list({ prefix: LOG_PREFIX, limit: LOG_SHOW })
+  const paths = blobs.map((b) => b.pathname).sort()
+  const events = (await Promise.all(paths.map((p) => readJson<LogEvent>(p).then((r) => r?.value ?? null).catch(() => null)))).filter(
+    (e): e is LogEvent => e !== null,
+  )
+  const legacy = (await readJson<{ events: LogEvent[] }>(LEGACY_LOG_PATH).catch(() => null))?.value.events ?? []
+  return [...events, ...legacy].sort((a, b) => b.at - a.at).slice(0, LOG_SHOW)
 }
 
 /** Best-effort append; logging must never break a tool call. */
 export async function appendLog(ev: LogEvent): Promise<void> {
   try {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const loaded = await readJson<{ events: LogEvent[] }>(LOG_PATH)
-      const events = [ev, ...(loaded?.value.events ?? [])].slice(0, LOG_KEEP)
-      if (await writeJson(LOG_PATH, { events }, loaded?.etag ?? null)) return
+    await writeJson(logPath(ev.at), ev, null)
+    // Occasional pruning keeps the newest LOG_KEEP events.
+    if (Math.random() < 0.05) {
+      const { blobs } = await list({ prefix: LOG_PREFIX, limit: 1000 })
+      const old = blobs.map((b) => b.pathname).sort().slice(LOG_KEEP)
+      if (old.length) await del(old)
     }
   } catch (err) {
     console.error('agent log failed', err)
@@ -122,8 +164,9 @@ export interface SiteSession {
   agentId: string
   entryId: string
   host: string
-  cookies: Record<string, string>
+  cookies: Cookie[]
   password: string // kept only to redact it from any page returned to the agent
+  username: string
   expiresAt: number
 }
 
@@ -141,6 +184,10 @@ export async function saveSession(handle: string, s: SiteSession, token: string)
   await writeJson(path, sealBox(s, token), existing?.etag ?? null)
 }
 
+export async function dropSession(handle: string): Promise<void> {
+  await removeJson(sessionPath(handle))
+}
+
 export async function loadSession(handle: string, token: string): Promise<SiteSession | null> {
   const loaded = await readJson<SealedBox>(sessionPath(handle))
   if (!loaded) return null
@@ -150,8 +197,15 @@ export async function loadSession(handle: string, token: string): Promise<SiteSe
       await removeJson(sessionPath(handle))
       return null
     }
-    return s
+    // Sessions saved before the Domain/Path-aware jar held a plain name->value map.
+    return { ...s, cookies: Array.isArray(s.cookies) ? s.cookies : [], username: s.username ?? '' }
   } catch {
     return null // sealed for another agent
   }
+}
+
+/** Deletes every browsing session (used when all agents are revoked). */
+export async function dropAllSessions(): Promise<void> {
+  const { blobs } = await list({ prefix: SESSION_PREFIX, limit: 1000 })
+  if (blobs.length) await del(blobs.map((b) => b.pathname))
 }

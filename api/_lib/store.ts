@@ -94,6 +94,12 @@ export async function archive(envelope: Envelope): Promise<void> {
   }
 }
 
+/** Deletes every archived version (they are encrypted under a master password that is no longer current). */
+export async function purgeHistory(): Promise<void> {
+  const { blobs } = await list({ prefix: HISTORY_PREFIX, limit: 1000 })
+  if (blobs.length) await del(blobs.map((b) => b.pathname))
+}
+
 export async function listHistory(): Promise<{ rev: number; at: number; size: number }[]> {
   const { blobs } = await list({ prefix: HISTORY_PREFIX, limit: 1000 })
   return blobs

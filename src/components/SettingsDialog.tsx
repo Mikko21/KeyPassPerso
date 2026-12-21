@@ -143,11 +143,11 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
     if (next !== next2) return setPwErr('Les mots de passe ne correspondent pas.')
     setPwBusy(true)
     try {
-      await vault.changePassword(cur, next)
+      const { historyPurged } = await vault.changePassword(cur, next)
       setCur('')
       setNext('')
       setNext2('')
-      toast('Mot de passe maître modifié')
+      toast(historyPurged ? 'Mot de passe maître modifié · anciennes versions supprimées' : 'Mot de passe maître modifié')
     } catch (err) {
       setPwErr(err instanceof Error ? err.message : 'Erreur')
     } finally {
@@ -175,7 +175,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
   async function revoke() {
     try {
       await vault.revokeSessions()
-      toast('Tous les autres appareils devront refaire la 2FA')
+      toast('Autres appareils déconnectés et accès agents révoqués')
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Erreur', 'error')
     }
@@ -279,7 +279,10 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
               </Field>
             </div>
             {next && <StrengthBar score={strength.score} label={strength.label} />}
-            <p className="text-xs text-ink-400">Les autres appareils devront se reconnecter avec le nouveau mot de passe et la 2FA.</p>
+            <p className="text-xs text-ink-400">
+              Les autres appareils devront se reconnecter avec le nouveau mot de passe et la 2FA. L’historique des versions, chiffré avec l’ancien mot de
+              passe, est supprimé.
+            </p>
             {pwErr && <p className="text-sm text-rose-300">{pwErr}</p>}
             <Button type="submit" disabled={!cur || !next || pwBusy}>
               {pwBusy && <Loader2 className="size-4 animate-spin" />} Changer le mot de passe
