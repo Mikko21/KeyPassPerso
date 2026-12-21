@@ -2,7 +2,7 @@
 
 import type { KdfParams, VaultEnvelope } from './crypto'
 
-export type ApiErrorCode = 'bad_password' | 'mfa_required' | 'bad_code' | 'locked' | 'conflict' | 'not_found' | 'invalid' | 'server' | 'network'
+export type ApiErrorCode = 'bad_password' | 'bad_credentials' | 'mfa_required' | 'bad_code' | 'locked' | 'conflict' | 'not_found' | 'invalid' | 'server' | 'network'
 
 export class ApiError extends Error {
   status: number
@@ -23,6 +23,8 @@ export interface AgentLogEvent {
   tool: string
   entry?: string
   url?: string
+  method?: string
+  fields?: Record<string, string>
   ok: boolean
   detail?: string
 }
@@ -81,7 +83,7 @@ export const api = {
     call<{ envelope: VaultEnvelope; recoveryLeft: number }>({ method: 'GET', authKey, session }),
 
   save: (authKey: string, session: string, body: { envelope: VaultEnvelope; baseRev: number; newAuthKey?: string }) =>
-    call<{ rev: number; session?: Session }>({ method: 'PUT', authKey, session, body }),
+    call<{ rev: number; session?: Session; historyPurged?: boolean }>({ method: 'PUT', authKey, session, body }),
 
   updateMfa: (authKey: string, session: string, body: { totpSecret?: string; code?: string; recovery?: string[] }) =>
     call<{ recoveryLeft: number }>({ method: 'POST', action: 'mfa', authKey, session, body }),

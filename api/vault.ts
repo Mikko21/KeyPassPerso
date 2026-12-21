@@ -9,7 +9,7 @@
 //   GET  /api/vault                         authKey + session -> envelope
 //   PUT  /api/vault                         authKey + session -> save (optimistic concurrency)
 //   POST /api/vault?action=mfa              authKey + session -> replace TOTP and/or recovery codes
-//   POST /api/vault?action=revoke           authKey + session -> invalidate all other sessions
+//   POST /api/vault?action=revoke           authKey + session -> invalidate all other sessions and every agent access
 //   GET  /api/vault?action=history          authKey + session -> archived versions
 //   GET  /api/vault?action=version&rev=N    authKey + session -> archived envelope
 //
@@ -29,16 +29,18 @@ import {
   verifySession,
   verifyTotp,
 } from './_lib/security.js'
-import { loadGrants, loadLog, updateGrants, type AgentGrant } from './_lib/agents.js'
-import { archive, listHistory, loadRecord, loadVersion, saveRecord, type Envelope, type StoredRecord } from './_lib/store.js'
+import { dropAllSessions, loadGrants, loadLog, MAX_GRANT_TTL_MS, updateGrants, type AgentGrant } from './_lib/agents.js'
+import { archive, listHistory, loadRecord, loadVersion, purgeHistory, saveRecord, type Envelope, type StoredRecord } from './_lib/store.js'
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024
 const IP_MAX_FAILS = 10
 const IP_WINDOW_MS = 15 * 60 * 1000
 const MFA_MAX_FAILS = 5
 const MFA_LOCK_MS = 15 * 60 * 1000
+// Must match KDF_ITERATIONS in src/lib/crypto.ts: never accept a weaker envelope.
+const MIN_KDF_ITERATIONS = 600_000
 
-type ErrorCode = 'bad_password' | 'mfa_required' | 'bad_code' | 'locked' | 'conflict' | 'not_found' | 'invalid' | 'server'
+type ErrorCode = 'bad_password' | 'bad_credentials' | 'mfa_required' | 'bad_code' | 'locked' | 'conflict' | 'not_found' | 'invalid' | 'server'
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -83,9 +85,11 @@ function isEnvelope(x: unknown): x is Envelope {
     e.v === 1 &&
     typeof e.iv === 'string' &&
     typeof e.ct === 'string' &&
+    e.kdf?.name === 'PBKDF2-SHA256' &&
     typeof e.kdf?.salt === 'string' &&
     Number.isInteger(e.kdf?.iterations) &&
-    e.kdf.iterations >= 100_000
+    e.kdf.iterations >= MIN_KDF_ITERATIONS &&
+    e.kdf.iterations <= 10_000_000
   )
 }
 
@@ -114,19 +118,25 @@ interface AuthContext {
   authKey: string
 }
 
-/** Verifies the password-derived authKey; optionally also a valid session (second factor already passed). */
+/**
+ * Verifies the password-derived authKey; optionally also a valid session (second factor already passed).
+ * The session is checked first: without one, a wrong and a right password get the same answer, so
+ * the API is never a master-password oracle for someone who does not also hold the second factor.
+ */
 async function authenticate(req: Request, requireSession: boolean): Promise<AuthContext | Response> {
   const ip = clientIp(req)
   if (ipLimited(ip)) return fail(429, 'locked', 'Trop de tentatives, réessaie dans 15 minutes')
   const loaded = await loadRecord()
   if (!loaded) return fail(404, 'not_found', 'Aucun coffre distant')
   const authKey = bearer(req)
-  if (!authKey || !safeEqual(sha256(authKey), loaded.value.authHash)) {
-    ipFailure(ip)
-    return fail(401, 'bad_password', 'Mot de passe maître incorrect')
-  }
   if (requireSession && !verifySession(req.headers.get('x-kpp-session'), loaded.value.authHash, loaded.value.sessionSecret)) {
     return fail(401, 'mfa_required', 'Code 2FA requis')
+  }
+  if (!authKey || !safeEqual(sha256(authKey), loaded.value.authHash)) {
+    ipFailure(ip)
+    return requireSession
+      ? fail(401, 'bad_password', 'Mot de passe maître incorrect')
+      : fail(401, 'bad_credentials', 'Mot de passe maître ou code 2FA incorrect')
   }
   return { record: loaded.value, etag: loaded.etag, authKey }
 }
@@ -174,9 +184,10 @@ async function setup(req: Request): Promise<Response> {
 }
 
 async function login(req: Request): Promise<Response> {
+  const body = (await readBody(req)) ?? {}
+  if (typeof body.code !== 'string' && typeof body.recoveryCode !== 'string') return fail(400, 'invalid', 'Code 2FA manquant')
   const ctx = await authenticate(req, false)
   if (ctx instanceof Response) return ctx
-  const body = (await readBody(req)) ?? {}
   const trust = body.trust === true
 
   // Up to 3 attempts so a concurrent write (CAS conflict) does not drop the anti-replay update.
@@ -218,7 +229,7 @@ async function login(req: Request): Promise<Response> {
     }
 
     if (await saveRecord(next, etag)) {
-      if (!ok) return fail(401, 'bad_code', 'Code invalide')
+      if (!ok) return fail(401, 'bad_credentials', 'Mot de passe maître ou code 2FA incorrect')
       return json({
         session: issueSession(next.authHash, next.sessionSecret, trust ? TRUSTED_TTL_MS : SESSION_TTL_MS),
         envelope: next.envelope,
@@ -268,8 +279,11 @@ async function save(req: Request): Promise<Response> {
     const latest = await loadRecord()
     return fail(409, 'conflict', 'Conflit de version', { envelope: latest?.value.envelope })
   }
-  await archive(record.envelope)
-  return json({ rev: next.envelope.rev, session })
+  // After a master password change, archived versions are still encrypted under the old password:
+  // drop them, so a leaked old password plus a Blob leak cannot reveal past data.
+  if (session) await purgeHistory().catch((err: unknown) => console.error('history purge failed', err))
+  else await archive(record.envelope)
+  return json({ rev: next.envelope.rev, session, historyPurged: !!session })
 }
 
 async function updateMfa(req: Request): Promise<Response> {
@@ -299,6 +313,9 @@ async function revoke(req: Request): Promise<Response> {
   if (ctx instanceof Response) return ctx
   const next: StoredRecord = { ...ctx.record, sessionSecret: newSecret() }
   if (!(await saveRecord(next, ctx.etag))) return fail(409, 'conflict', 'Conflit, réessaie')
+  // "Disconnect every device" also cuts every AI agent and its open browsing sessions.
+  await updateGrants(() => [])
+  await dropAllSessions().catch((err: unknown) => console.error('agent sessions purge failed', err))
   return json({ session: issueSession(next.authHash, next.sessionSecret, SESSION_TTL_MS) })
 }
 
@@ -317,17 +334,44 @@ async function version(req: Request, rev: number): Promise<Response> {
 
 // ---------- Agent access management (owner only: password + second factor) ----------
 
+function isHttpsOn(url: unknown, host: string): boolean {
+  if (typeof url !== 'string') return false
+  try {
+    const u = new URL(url)
+    const h = u.hostname.toLowerCase()
+    return u.protocol === 'https:' && (h === host || h === `www.${host}`)
+  } catch {
+    return false
+  }
+}
+
 function isGrant(x: unknown): x is AgentGrant {
   const g = x as AgentGrant
+  const now = Date.now()
   return (
     !!g &&
     typeof g.id === 'string' &&
     typeof g.name === 'string' &&
     /^[0-9a-f]{64}$/.test(g.tokenHash ?? '') &&
-    (g.expiresAt === null || Number.isFinite(g.expiresAt)) &&
+    // Every access expires, at most 90 days ahead (1 h slack for clock skew).
+    Number.isFinite(g.expiresAt) &&
+    g.expiresAt > now &&
+    g.expiresAt <= now + MAX_GRANT_TTL_MS + 3600_000 &&
+    (g.mode === 'read' || g.mode === 'submit') &&
+    typeof g.subdomains === 'boolean' &&
+    Array.isArray(g.submitPaths) &&
+    g.submitPaths.length <= 20 &&
+    g.submitPaths.every((p) => typeof p === 'string' && /^\/[^\s?#]{0,200}$/.test(p)) &&
     Array.isArray(g.entries) &&
     g.entries.length <= 200 &&
-    g.entries.every((e) => typeof e.entryId === 'string' && typeof e.title === 'string' && /^[a-z0-9.-]+$/.test(e.host ?? '') && typeof e.sealed?.ct === 'string')
+    g.entries.every(
+      (e) =>
+        typeof e.entryId === 'string' &&
+        typeof e.title === 'string' &&
+        /^[a-z0-9.-]+$/.test(e.host ?? '') &&
+        isHttpsOn(e.loginUrl, e.host) &&
+        typeof e.sealed?.ct === 'string',
+    )
   )
 }
 
@@ -336,8 +380,8 @@ async function agents(req: Request): Promise<Response> {
   if (ctx instanceof Response) return ctx
   const [{ agents: list }, log] = await Promise.all([loadGrants(), loadLog()])
   return json({
-    agents: list.map((a) => ({ id: a.id, name: a.name, createdAt: a.createdAt, expiresAt: a.expiresAt, entries: a.entries.map((e) => e.entryId) })),
-    log: log.slice(0, 100),
+    agents: list.map((a) => ({ id: a.id, name: a.name, createdAt: a.createdAt, expiresAt: a.expiresAt, mode: a.mode, entries: a.entries.map((e) => e.entryId) })),
+    log,
   })
 }
 
@@ -353,7 +397,16 @@ async function agentSave(req: Request): Promise<Response> {
     tokenHash: grant.tokenHash,
     createdAt: grant.createdAt || Date.now(),
     expiresAt: grant.expiresAt,
-    entries: grant.entries.map((e) => ({ entryId: e.entryId, title: e.title.slice(0, 120), host: e.host, sealed: { iv: e.sealed.iv, ct: e.sealed.ct } })),
+    mode: grant.mode,
+    submitPaths: grant.submitPaths,
+    subdomains: grant.subdomains,
+    entries: grant.entries.map((e) => ({
+      entryId: e.entryId,
+      title: e.title.slice(0, 120),
+      host: e.host,
+      loginUrl: e.loginUrl,
+      sealed: { iv: e.sealed.iv, ct: e.sealed.ct },
+    })),
   }
   await updateGrants((list) => [...list.filter((a) => a.id !== clean.id), clean])
   return json({ ok: true })

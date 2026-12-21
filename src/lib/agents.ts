@@ -34,9 +34,36 @@ export async function sealForAgent(value: unknown, token: string): Promise<{ iv:
   return { iv: toB64(iv), ct: toB64(new Uint8Array(ct)) }
 }
 
-/** Entries an agent can log in with: they need a site and a password. */
+/** Entries an agent can log in with: they need an https site (or a bare domain) and a password. */
 export function isShareable(e: Entry): boolean {
-  return !!e.password && !!hostOf(e.url)
+  return !!e.password && !!hostOf(e.url) && (!e.url.includes('://') || e.url.toLowerCase().startsWith('https://'))
+}
+
+export const MAX_AGENT_DAYS = 90
+const MAX_AGENT_MS = MAX_AGENT_DAYS * 24 * 3600 * 1000
+
+/** Every access expires: legacy "never" accesses are capped at 90 days after creation. */
+export function effectiveExpiry(access: AgentAccess): number {
+  const cap = access.createdAt + MAX_AGENT_MS
+  return access.expiresAt === null ? cap : Math.min(access.expiresAt, cap, Date.now() + MAX_AGENT_MS)
+}
+
+/** One path per line or comma; keeps only absolute paths without query string. */
+export function parseSubmitPaths(input: string): string[] {
+  return [
+    ...new Set(
+      input
+        .split(/[\n,]/)
+        .map((p) => p.trim())
+        .filter(Boolean)
+        .map((p) => (p.startsWith('/') ? p : `/${p}`))
+        .filter((p) => /^\/[^\s?#]{0,200}$/.test(p)),
+    ),
+  ].slice(0, 20)
+}
+
+function loginUrlOf(e: Entry): string {
+  return e.url.includes('://') ? e.url : `https://${e.url}`
 }
 
 /** Server-side grant: only sealed credentials and the token hash, never the token itself. */
@@ -47,13 +74,18 @@ export async function buildGrant(access: AgentAccess, entries: Entry[]) {
     name: access.name,
     tokenHash: await hashToken(access.token),
     createdAt: access.createdAt,
-    expiresAt: access.expiresAt,
+    expiresAt: effectiveExpiry(access),
+    mode: access.mode === 'submit' ? 'submit' : 'read',
+    submitPaths: access.mode === 'submit' ? (access.submitPaths ?? []) : [],
+    subdomains: access.subdomains === true,
     entries: await Promise.all(
       shared.map(async (e) => ({
         entryId: e.id,
         title: e.title,
         host: hostOf(e.url).toLowerCase(),
-        sealed: await sealForAgent({ username: e.username, password: e.password, url: e.url, totp: e.totp }, access.token),
+        loginUrl: loginUrlOf(e),
+        // Least privilege: the site's own TOTP secret is never shared with an agent.
+        sealed: await sealForAgent({ username: e.username, password: e.password }, access.token),
       })),
     ),
   }
@@ -62,7 +94,7 @@ export async function buildGrant(access: AgentAccess, entries: Entry[]) {
 /** Changes to this signature mean the server-side grant must be re-sealed. */
 export function grantSignature(access: AgentAccess, entries: Entry[]): string {
   const parts = access.entryIds.map((id) => `${id}:${entries.find((e) => e.id === id)?.updatedAt ?? 0}`)
-  return `${access.name}|${access.expiresAt}|${parts.join(',')}`
+  return `${access.name}|${access.expiresAt}|${access.mode ?? 'read'}|${(access.submitPaths ?? []).join(' ')}|${access.subdomains ? 1 : 0}|${parts.join(',')}`
 }
 
 export const MCP_URL = `${typeof location !== 'undefined' ? location.origin : 'https://keypassperso.vercel.app'}/api/mcp`
